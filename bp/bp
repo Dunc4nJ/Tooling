@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BP_VERSION="0.1.0"
+
+# Exit codes
+EXIT_SUCCESS=0
+EXIT_PARTIAL_FAILURE=1
+EXIT_USAGE_ERROR=2
+EXIT_DEPENDENCY_ERROR=3
+EXIT_CONFIG_ERROR=4
+EXIT_BUSY_ERROR=12
+
+BP_HOME="${BP_HOME:-.bp}"
+BP_LOG_DIR="$BP_HOME/logs"
+BP_RUN_PID="$BP_HOME/run.pid"
+
+# JSON robot output helpers
+bp_emit_error_code_tag() {
+  local code="${1:-internal_error}"
+  printf 'BP_ERROR_CODE=%s\n' "$code" >&2
+}
+
+bp_exit_code_for_code() {
+  local code="$1"
+  case "$code" in
+    ok) echo "$EXIT_SUCCESS" ;;
+    usage_error) echo "$EXIT_USAGE_ERROR" ;;
+    dependency_missing) echo "$EXIT_DEPENDENCY_ERROR" ;;
+    not_configured|config_error|validation_failed) echo "$EXIT_CONFIG_ERROR" ;;
+    busy) echo "$EXIT_BUSY_ERROR" ;;
+    internal_error|not_implemented|partial_failure) echo "$EXIT_PARTIAL_FAILURE" ;;
+    *) echo "$EXIT_PARTIAL_FAILURE" ;;
+  esac
+}
+
+bp_json_envelope() {
+  local code="$1"
+  local data="$2"
+  local hint="${3:-}"
+  local ts
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if [[ -n "$hint" ]]; then
+    jq -nc --arg code "$code" --arg hint "$hint" --arg v "$BP_VERSION" --arg ts "$ts" --argjson data "$data" '{ok: ($code=="ok"), code: $code, data: $data, hint: $hint, meta: {v: $v, ts: $ts}}'
+  else
+    jq -nc --arg code "$code" --arg v "$BP_VERSION" --arg ts "$ts" --argjson data "$data" '{ok: ($code=="ok"), code: $code, data: $data, meta: {v: $v, ts: $ts}}'
+  fi
+}
+
+bp_log() {
+  local level="$1"; shift
+  local msg="$*"
+  printf '[%s] %s\n' "$level" "$msg" >&2
+}
+
+bp_die() {
+  local code="$1"; shift
+  local msg="$*"
+  bp_emit_error_code_tag "$code"
+  bp_log "error" "$msg"
+  exit "$(bp_exit_code_for_code "$code")"
+}
+
+bp_require_cmd() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || bp_die dependency_missing "Missing dependency: $cmd"
+}
+
+bp_usage() {
+  cat <<'USAGE'
+Usage: bp <command> [options]
+
+Commands:
+  setup         Initialize workflow config
+  run           Run full pipeline (decompose → validate → converge → apply)
+  decompose     Decompose a plan into beads
+  validate      Validate a round
+  refine        Refine a round
+  converge      Iterate refine/validate until convergence
+  apply         Apply final round beads to br
+  status        Show current run status
+  stats         Show convergence metrics
+  diff          Diff round artifacts
+  doctor        Environment checks
+  robot         JSON API
+  help          Show this help
+USAGE
+}
+
+bp_read_config() {
+  local workflow="$1"
+  local config_file="$BP_HOME/workflows/${workflow}.yaml"
+  if [[ ! -f "$config_file" ]]; then
+    bp_die config_error "Workflow not found: $workflow"
+  fi
+  echo "$config_file"
+}
+
+bp_get_config_value() {
+  local key="$1"; local file="$2"; local default="$3"
+  # naive yaml parsing for simple keys (no nesting)
+  local val
+  val=$(rg -n "^${key}:" "$file" | head -n1 | awk -F': ' '{print $2}' || true)
+  if [[ -z "$val" ]]; then
+    echo "$default"
+  else
+    echo "$val"
+  fi
+}
+
+bp_get_nested_value() {
+  local file="$1"; local section="$2"; local key="$3"; local default="$4"
+  local val
+  val=$(awk -v section="$section" -v key="$key" '
+    $1==section":" {in_section=1; next}
+    in_section && $1==key":" {print $2; exit}
+    in_section && $1 ~ /^[^[:space:]]/ {in_section=0}
+  ' "$file" || true)
+  if [[ -z "$val" ]]; then
+    echo "$default"
+  else
+    echo "$val"
+  fi
+}
+
+bp_init_dirs() {
+  mkdir -p "$BP_HOME" "$BP_HOME/workflows" "$BP_HOME/rounds" "$BP_HOME/analytics" "$BP_LOG_DIR" "$BP_HOME/tmp"
+}
+
+bp_lock() {
+  local lockfile="$BP_HOME/run.lock"
+  if [[ -f "$lockfile" ]]; then
+    bp_die busy "Another bp run appears active (lockfile present)."
+  fi
+  echo $$ > "$lockfile"
+}
+
+bp_unlock() {
+  rm -f "$BP_HOME/run.lock"
+}
+
+bp_setup() {
+  bp_init_dirs
+  local workflow="default"
+  read -r -p "Workflow name [default]: " workflow_in || true
+  if [[ -n "$workflow_in" ]]; then workflow="$workflow_in"; fi
+
+  local plan_path=".plans/plan.md"
+  read -r -p "Plan path [.plans/plan.md]: " plan_in || true
+  if [[ -n "$plan_in" ]]; then plan_path="$plan_in"; fi
+
+  if [[ ! -d ".beads" ]]; then
+    br init >/dev/null 2>&1 || true
+  fi
+
+  local provider="claude"
+  read -r -p "Provider (claude|codex) [claude]: " provider_in || true
+  if [[ -n "$provider_in" ]]; then provider="$provider_in"; fi
+
+  local claude_model="claude-opus-4-5"
+  read -r -p "Claude model [claude-opus-4-5]: " claude_model_in || true
+  if [[ -n "$claude_model_in" ]]; then claude_model="$claude_model_in"; fi
+
+  local codex_model="gpt-5.2"
+  read -r -p "Codex model [gpt-5.2]: " codex_model_in || true
+  if [[ -n "$codex_model_in" ]]; then codex_model="$codex_model_in"; fi
+
+  local threshold="0.70"
+  read -r -p "Convergence threshold [0.70]: " thr_in || true
+  if [[ -n "$thr_in" ]]; then threshold="$thr_in"; fi
+
+  local max_rounds="10"
+  read -r -p "Max rounds [10]: " max_in || true
+  if [[ -n "$max_in" ]]; then max_rounds="$max_in"; fi
+
+  cat > "$BP_HOME/config.yaml" <<EOF_CFG
+version: 1
+workflow: $workflow
+EOF_CFG
+
+  cat > "$BP_HOME/workflows/${workflow}.yaml" <<EOF_WF
+version: 1
+plan_path: $plan_path
+provider: $provider
+claude_model: $claude_model
+codex_model: $codex_model
+claude_flags: --dangerously-skip-permissions
+codex_flags: --dangerously-bypass-approvals-and-sandbox -c model_reasoning_effort=high -c model_reasoning_summary_format=experimental --enable web_search_request
+br_flags:
+bv_flags:
+max_rounds: $max_rounds
+threshold: $threshold
+convergence:
+  weights:
+    quality: 0.40
+    structural: 0.30
+    validation: 0.30
+EOF_WF
+
+  bp_log info "Created workflow: $workflow"
+}
+
+bp_doctor() {
+  bp_require_cmd jq
+  bp_require_cmd br
+  bp_require_cmd bv
+  bp_require_cmd rg
+  command -v claude >/dev/null 2>&1 || bp_log "warn" "claude not found on PATH"
+  command -v codex >/dev/null 2>&1 || bp_log "warn" "codex not found on PATH"
+  bp_log info "All required dependencies found."
+}
+
+bp_robot() {
+  local subcmd="${1:-}"
+  shift || true
+  case "$subcmd" in
+    status)
+      local data
+      if [[ -f "$BP_RUN_PID" ]]; then
+        local pid
+        pid=$(cat "$BP_RUN_PID")
+        if kill -0 "$pid" 2>/dev/null; then
+          data=$(jq -nc --arg pid "$pid" '{status:"running", pid: $pid}')
+        else
+          data=$(jq -nc '{status:"stale"}')
+        fi
+      else
+        data=$(jq -nc '{status:"idle"}')
+      fi
+      bp_json_envelope ok "$data"
+      ;;
+    workflows)
+      bp_init_dirs
+      local wf
+      wf=$(ls "$BP_HOME/workflows" 2>/dev/null | sed 's/\.yaml$//' | jq -R -s -c 'split("\n")[:-1]')
+      bp_json_envelope ok "$wf"
+      ;;
+    run)
+      bp_run "$@" --robot
+      ;;
+    metrics)
+      local workflow
+      workflow=$(bp_current_workflow)
+      local metrics_file="$BP_HOME/analytics/${workflow}/metrics.json"
+      if [[ -f "$metrics_file" ]]; then
+        bp_json_envelope ok "$(cat "$metrics_file")"
+      else
+        bp_json_envelope ok "{}"
+      fi
+      ;;
+    help|""|*)
+      bp_json_envelope usage_error '"unknown robot command"' "Use: bp robot status|workflows|run|metrics"
+      ;;
+  esac
+}
+
+bp_current_workflow() {
+  if [[ -f "$BP_HOME/config.yaml" ]]; then
+    rg -n '^workflow:' "$BP_HOME/config.yaml" | head -n1 | awk -F': ' '{print $2}'
+  else
+    echo "default"
+  fi
+}
+
+bp_status() {
+  if [[ -f "$BP_RUN_PID" ]]; then
+    local pid
+    pid=$(cat "$BP_RUN_PID")
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "Status: running (pid $pid)"
+    else
+      echo "Status: stale (pid $pid)"
+    fi
+  else
+    echo "Status: idle"
+  fi
+}
+
+bp_stats() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local metrics_file="$BP_HOME/analytics/${workflow}/metrics.json"
+  if [[ -f "$metrics_file" ]]; then
+    cat "$metrics_file"
+  else
+    echo "{}"
+  fi
+}
+
+bp_diff() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local round_a="${1:-}"
+  local round_b="${2:-}"
+  if [[ -z "$round_a" ]]; then
+    bp_die usage_error "bp diff <roundA> [roundB]"
+  fi
+  if [[ -z "$round_b" ]]; then
+    round_b=$((round_a - 1))
+  fi
+  local file_a="$BP_HOME/rounds/${workflow}/round_${round_a}_beads.json"
+  local file_b="$BP_HOME/rounds/${workflow}/round_${round_b}_beads.json"
+  if [[ ! -f "$file_a" || ! -f "$file_b" ]]; then
+    bp_die config_error "Round files not found: $file_a or $file_b"
+  fi
+  diff -u "$file_b" "$file_a" || true
+}
+
+bp_read_flags() {
+  local __name="$1"
+  local flags="$2"
+  local -a arr=()
+  if [[ -n "$flags" ]]; then
+    read -r -a arr <<< "$flags"
+  fi
+  eval "$__name=(\"\${arr[@]}\")"
+}
+
+bp_provider() {
+  local workflow="$1"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local provider
+  provider=$(bp_get_config_value "provider" "$cfg" "")
+  if [[ -z "$provider" ]]; then
+    provider=$(bp_get_config_value "agent" "$cfg" "claude")
+  fi
+  echo "$provider"
+}
+
+bp_invoke_claude() {
+  local prompt="$1"
+  local log_file="$2"
+  local workflow="$3"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local model
+  model=$(bp_get_config_value "claude_model" "$cfg" "claude-opus-4-5")
+  local flags_str
+  flags_str=$(bp_get_config_value "claude_flags" "$cfg" "--dangerously-skip-permissions")
+  local -a flags
+  bp_read_flags flags "$flags_str"
+
+  ENABLE_BACKGROUND_TASKS=1 claude "${flags[@]}" --model "$model" -p "$prompt" >> "$log_file" 2>&1
+}
+
+bp_invoke_codex() {
+  local prompt="$1"
+  local log_file="$2"
+  local workflow="$3"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local model
+  model=$(bp_get_config_value "codex_model" "$cfg" "gpt-5.2")
+  local flags_str
+  flags_str=$(bp_get_config_value "codex_flags" "$cfg" "--dangerously-bypass-approvals-and-sandbox")
+  local -a flags
+  bp_read_flags flags "$flags_str"
+
+  codex exec -m "$model" "${flags[@]}" "$prompt" >> "$log_file" 2>&1
+}
+
+bp_invoke_provider() {
+  local prompt="$1"
+  local log_file="$2"
+  local workflow="$3"
+  local provider
+  provider=$(bp_provider "$workflow")
+  case "$provider" in
+    claude) bp_invoke_claude "$prompt" "$log_file" "$workflow" ;;
+    codex) bp_invoke_codex "$prompt" "$log_file" "$workflow" ;;
+    *) bp_die config_error "Unknown provider: $provider" ;;
+  esac
+}
+
+bp_prompt_decompose() {
+  local workflow="$1"
+  local plan_path="$2"
+  local report_path="$3"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local br_flags
+  br_flags=$(bp_get_config_value "br_flags" "$cfg" "")
+
+  cat <<EOF
+You are running in a repo with the beads system.
+
+Task: Decompose the plan at: $plan_path
+
+Rules:
+- Use br/bv commands (NOT bd).
+- Create beads via \`br create\`, set deps via \`br dep add\`, create epics where appropriate.
+- If .beads is missing, run: br init
+- Write a report to: $report_path
+
+If br_flags is set, append: $br_flags
+
+Report format (Markdown):
+## Summary
+## Beads Created
+## Dependencies Added
+## Issues / Notes
+## Commands Run
+
+Start now.
+EOF
+}
+
+bp_prompt_validate() {
+  local workflow="$1"
+  local plan_path="$2"
+  local report_path="$3"
+  local round="$4"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local br_flags
+  br_flags=$(bp_get_config_value "br_flags" "$cfg" "")
+  local bv_flags
+  bv_flags=$(bp_get_config_value "bv_flags" "$cfg" "")
+
+  cat <<EOF
+You are validating beads for round $round.
+
+Plan path: $plan_path
+Write report to: $report_path
+
+Validation goals:
+1) Self-containment (Task + Acceptance Criteria)
+2) Spec coverage (every requirement has a bead)
+3) Orphan detection (no scope creep)
+4) Dependency correctness (no cycles, correct epic direction)
+
+Use br/bv commands directly to fix issues.
+
+If br_flags is set, append: $br_flags
+If bv_flags is set, append: $bv_flags
+
+Report format (Markdown):
+## Summary
+## Issues Found
+## Fixes Applied
+## Commands Run
+## Convergence Notes
+
+Start now.
+EOF
+}
+
+bp_decompose() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local plan_path
+  plan_path=$(bp_get_config_value "plan_path" "$cfg" "")
+  if [[ -z "$plan_path" || ! -f "$plan_path" ]]; then
+    bp_die config_error "Plan not found: $plan_path"
+  fi
+
+  mkdir -p "$BP_HOME/decomposition"
+  local report="$BP_HOME/decomposition/${workflow}.md"
+  local log_file="$BP_LOG_DIR/decompose_${workflow}_$(date -u +%Y%m%dT%H%M%SZ).log"
+  local prompt
+  prompt=$(bp_prompt_decompose "$workflow" "$plan_path" "$report")
+  bp_invoke_provider "$prompt" "$log_file" "$workflow"
+  bp_log info "Decompose report: $report"
+}
+
+bp_validate_round() {
+  local workflow="$1"; local round="$2"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local plan_path
+  plan_path=$(bp_get_config_value "plan_path" "$cfg" "")
+  if [[ -z "$plan_path" || ! -f "$plan_path" ]]; then
+    bp_die config_error "Plan not found: $plan_path"
+  fi
+  mkdir -p "$BP_HOME/rounds/${workflow}"
+  local report="$BP_HOME/rounds/${workflow}/round_${round}.md"
+  local log_file="$BP_LOG_DIR/validate_${workflow}_round_${round}_$(date -u +%Y%m%dT%H%M%SZ).log"
+  local prompt
+  prompt=$(bp_prompt_validate "$workflow" "$plan_path" "$report" "$round")
+  bp_invoke_provider "$prompt" "$log_file" "$workflow"
+  bp_log info "Validation report: $report"
+}
+
+bp_refine_round() {
+  local workflow="$1"; local round="$2"
+  bp_validate_round "$workflow" "$round"
+}
+
+bp_calc_quality_signal() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local br_flags_str
+  br_flags_str=$(bp_get_config_value "br_flags" "$cfg" "")
+  local -a br_flags
+  bp_read_flags br_flags "$br_flags_str"
+
+  local open_count
+  open_count=$(br count --json "${br_flags[@]}" 2>/dev/null | jq '.open // 0' || echo 0)
+  if [[ "$open_count" -eq 0 ]]; then
+    echo "0.50"
+  else
+    echo "0.70"
+  fi
+}
+
+bp_calc_validation_signal() {
+  local bv_suggest_json="$1"
+  local cycles missing dupes
+  cycles=$(echo "$bv_suggest_json" | jq '[.suggestions[]? | select(.type=="cycle")] | length')
+  missing=$(echo "$bv_suggest_json" | jq '[.suggestions[]? | select(.type=="dependency")] | length')
+  dupes=$(echo "$bv_suggest_json" | jq '[.suggestions[]? | select(.type=="duplicate")] | length')
+  local weighted=$((cycles*3 + missing*2 + dupes*1))
+  local max_expected=15
+  awk -v w="$weighted" -v m="$max_expected" 'BEGIN{score=1-(w/m); if(score<0)score=0; if(score>1)score=1; printf "%.2f", score}'
+}
+
+bp_calc_structural_signal() {
+  local bv_insights_json="$1"
+  local orphan_count total_beads
+  orphan_count=$(echo "$bv_insights_json" | jq '.orphan_count // 0')
+  total_beads=$(echo "$bv_insights_json" | jq '.total_beads // 0')
+  if [[ "$total_beads" -le 0 ]]; then
+    echo "0.50"
+    return
+  fi
+  awk -v o="$orphan_count" -v t="$total_beads" 'BEGIN{score=1-(o/t); if(score<0)score=0; if(score>1)score=1; printf "%.2f", score}'
+}
+
+bp_convergence_score() {
+  local workflow="$1"; local round="$2"; local bv_post_json="$3"
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local wq ws wv
+  wq=$(bp_get_nested_value "$cfg" "weights" "quality" "0.40")
+  ws=$(bp_get_nested_value "$cfg" "weights" "structural" "0.30")
+  wv=$(bp_get_nested_value "$cfg" "weights" "validation" "0.30")
+  local quality
+  quality=$(bp_calc_quality_signal)
+  local structural
+  structural=$(bp_calc_structural_signal "$(echo "$bv_post_json" | jq '.insights // {}')")
+  local validation
+  validation=$(bp_calc_validation_signal "$(echo "$bv_post_json" | jq '.suggest // {}')")
+  local score
+  score=$(awk -v q="$quality" -v s="$structural" -v v="$validation" -v wq="$wq" -v ws="$ws" -v wv="$wv" 'BEGIN{printf "%.2f", (q*wq)+(s*ws)+(v*wv)}')
+  jq -nc --argjson score "$score" --argjson q "$quality" --argjson s "$structural" --argjson v "$validation" '{score:$score, signals:{quality:$q, structural:$s, validation:$v}}'
+}
+
+bp_update_metrics() {
+  local workflow="$1"; local round="$2"; local score_json="$3"
+  local metrics_dir="$BP_HOME/analytics/${workflow}"
+  mkdir -p "$metrics_dir"
+  local metrics_file="$metrics_dir/metrics.json"
+  if [[ ! -f "$metrics_file" ]]; then
+    echo '{"schema_version":"1.0.0","rounds":[]}' > "$metrics_file"
+  fi
+  local updated
+  updated=$(jq --argjson round "$round" --argjson score "$score_json" '.rounds += [{round:$round, score:$score.score, signals:$score.signals}]' "$metrics_file")
+  echo "$updated" > "$metrics_file"
+}
+
+bp_run_bv_post() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local bv_flags_str
+  bv_flags_str=$(bp_get_config_value "bv_flags" "$cfg" "")
+  local -a bv_flags
+  bp_read_flags bv_flags "$bv_flags_str"
+  local insights
+  insights=$(bv --robot-insights "${bv_flags[@]}" 2>/dev/null || echo '{"insights":{}}')
+  local suggest
+  suggest=$(bv --robot-suggest "${bv_flags[@]}" 2>/dev/null || echo '{"suggestions":[]}')
+  jq -nc --argjson insights "$insights" --argjson suggest "$suggest" '{insights:$insights.insights, suggest:$suggest}'
+}
+
+bp_converge() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local cfg
+  cfg=$(bp_read_config "$workflow")
+  local max_rounds threshold
+  max_rounds=$(bp_get_config_value "max_rounds" "$cfg" "10")
+  threshold=$(bp_get_config_value "threshold" "$cfg" "0.70")
+
+  local round=1
+  while [[ "$round" -le "$max_rounds" ]]; do
+    bp_validate_round "$workflow" "$round"
+
+    local bv_post
+    bv_post=$(bp_run_bv_post)
+    local score_json
+    score_json=$(bp_convergence_score "$workflow" "$round" "$bv_post")
+    bp_update_metrics "$workflow" "$round" "$score_json"
+
+    local score
+    score=$(echo "$score_json" | jq -r '.score')
+    bp_log info "Round $round convergence score: $score (threshold $threshold)"
+    if awk -v s="$score" -v t="$threshold" 'BEGIN{exit !(s>=t)}'; then
+      bp_log info "Converged at round $round"
+      echo "$round" > "$BP_HOME/rounds/${workflow}/converged_round"
+      return
+    fi
+    round=$((round + 1))
+  done
+  bp_log info "Max rounds reached without convergence"
+  echo "$max_rounds" > "$BP_HOME/rounds/${workflow}/converged_round"
+}
+
+bp_apply() {
+  local workflow
+  workflow=$(bp_current_workflow)
+  local round_file="$BP_HOME/rounds/${workflow}/converged_round"
+  if [[ ! -f "$round_file" ]]; then
+    bp_die config_error "No converged round found. Run bp converge first."
+  fi
+  local round
+  round=$(cat "$round_file")
+
+  local report="$BP_HOME/rounds/${workflow}/final.md"
+  cat > "$report" <<EOF_LOG
+# BP Apply (No-op)
+
+**Workflow:** $workflow
+**Converged round:** $round
+**Created:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+Beads are applied during LLM rounds via br commands.
+EOF_LOG
+  bp_log info "Wrote final report: $report"
+}
+
+bp_run_foreground() {
+  bp_lock
+  bp_cleanup_run() {
+    bp_unlock
+    if [[ "${BP_BACKGROUND_RUN:-}" == "1" ]]; then
+      rm -f "$BP_RUN_PID"
+    fi
+  }
+  trap bp_cleanup_run EXIT
+  bp_init_dirs
+  bp_doctor
+  bp_decompose
+  bp_converge
+  bp_apply
+}
+
+bp_run() {
+  local robot_mode="false"
+  for arg in "$@"; do
+    if [[ "$arg" == "--robot" ]]; then
+      robot_mode="true"
+    fi
+  done
+
+  if [[ "$robot_mode" == "true" ]]; then
+    # run in foreground for robot to capture status
+    bp_run_foreground
+    bp_json_envelope ok "{}"
+    return
+  fi
+
+  if [[ "${1:-}" == "--wait" ]]; then
+    bp_run_foreground
+    return
+  fi
+
+  bp_init_dirs
+  if [[ -f "$BP_RUN_PID" ]]; then
+    bp_die busy "Run already active."
+  fi
+
+  nohup env BP_BACKGROUND_RUN=1 "$0" run --wait > "$BP_LOG_DIR/run_$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1 &
+  echo $! > "$BP_RUN_PID"
+  bp_log info "Started background run (pid $(cat "$BP_RUN_PID"))"
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  case "$cmd" in
+    setup) bp_setup ;;
+    run) bp_run "$@" ;;
+    decompose) bp_decompose ;;
+    validate)
+      local workflow
+      workflow=$(bp_current_workflow)
+      bp_validate_round "$workflow" "${1:-0}"
+      ;;
+    refine)
+      local workflow
+      workflow=$(bp_current_workflow)
+      bp_refine_round "$workflow" "${1:-1}"
+      ;;
+    converge) bp_converge ;;
+    apply) bp_apply ;;
+    status) bp_status ;;
+    stats) bp_stats ;;
+    diff) bp_diff "$@" ;;
+    doctor) bp_doctor ;;
+    robot) bp_robot "$@" ;;
+    help|--help|-h) bp_usage ;;
+    *) bp_usage; exit 1 ;;
+  esac
+}
+
+main "$@"

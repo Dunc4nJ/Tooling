@@ -1,0 +1,20 @@
+{
+  "schema_version": "1",
+  "meta": {
+    "round": 0,
+    "focus": "decompose",
+    "plan": ""
+  },
+  "beads": [
+    {
+      "id": "bp-1",
+      "title": "",
+      "type": "task",
+      "description": "## Task\n\n\n## Background & Reasoning\n\n\n## Key Files\n\n\n## Implementation Details\n\n\n## Acceptance Criteria\n\n- [ ] \n\n## Considerations & Edge Cases\n\n\n## Notes for Future Self\n",
+      "acceptance_criteria": [
+        ""
+      ],
+      "dependencies": []
+    }
+  ]
+}
