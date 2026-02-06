@@ -1,43 +1,18 @@
-# IDE
+# Tooling monorepo
+
+# OS/editor
+.DS_Store
 .idea/
 .vscode/
-*.swp
-*.swo
-*~
 
-# OS
-.DS_Store
-Thumbs.db
+# Task system (keep tracked content, ignore temp)
+_task-system/**/.tmp
+_task-system/**/.DS_Store
 
-# Dependencies
-node_modules/
-vendor/
-.venv/
-venv/
-__pycache__/
+# Beads per-project
+**/.beads/*.db-wal
+**/.beads/*.db-shm
 
-# Build outputs
-dist/
-build/
-*.exe
-*.dll
-*.so
-*.dylib
-
-# Logs
-*.log
-logs/
-
-# Environment
-.env
-.env.local
-.env.*.local
-
-# Coverage
-coverage/
-*.lcov
-
-# Go
-*.test
-*.out
-go.work
+# NTM/Claude local state (should live outside repo)
+.ntm/
+.claude/
